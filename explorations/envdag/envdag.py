@@ -128,9 +128,11 @@ def cmd_init(args):
     print(node["id"])
 
 
-def cmd_run(args):
+def execute_plan(parent_id, plan, *, net=False, timeout=120):
+    """Fork parent, run plan in its band, commit the delta. Returns the node
+    dict (with "deduped": True when the resulting state already existed).
+    Library entrypoint — cmd_run is the CLI wrapper."""
     store_dirs()
-    parent_id = args.parent or get_head()
     parent = load_node(parent_id)
     lowers = lower_dirs(parent_id)
 
@@ -154,20 +156,20 @@ exec sh -c "$ENVDAG_PLAN"
     inner.chmod(0o755)
 
     unshare = ["unshare", "--mount", "--map-root-user"]
-    if not args.net:
+    if not net:
         unshare.append("--net")
 
-    env = dict(os.environ, ENVDAG_PLAN=args.plan)
+    env = dict(os.environ, ENVDAG_PLAN=plan)
     t0 = time.monotonic()
     proc = subprocess.run(
         unshare + ["sh", str(inner)],
-        env=env, capture_output=True, text=True, timeout=args.timeout,
+        env=env, capture_output=True, text=True, timeout=timeout,
     )
     run_ms = int((time.monotonic() - t0) * 1000)
 
     if proc.returncode == INFRA_EXIT:
         shutil.rmtree(staging)
-        sys.exit(f"infra failure (mount setup):\n{proc.stderr}")
+        raise RuntimeError(f"infra failure (mount setup):\n{proc.stderr}")
 
     t1 = time.monotonic()
     layer_hash = hash_tree(upper)
@@ -176,10 +178,10 @@ exec sh -c "$ENVDAG_PLAN"
     if node_path(node_id).exists():
         # Content-addressed dedup: identical resulting state already exists.
         shutil.rmtree(staging)
-        print(f"dedup: state already exists as node {node_id}", file=sys.stderr)
-        print(node_id)
         set_head(node_id)
-        return
+        node = load_node(node_id)
+        node["deduped"] = True
+        return node
 
     files_changed = sum(1 for p in upper.rglob("*") if not p.is_dir())
     layer_dst = STORE / "layers" / layer_hash
@@ -188,13 +190,13 @@ exec sh -c "$ENVDAG_PLAN"
     shutil.rmtree(staging)
     commit_ms = int((time.monotonic() - t1) * 1000)
 
-    pure = not args.net
+    pure = not net
     node = {
         "id": node_id,
         "parent": parent_id,
         "layer": layer_hash,
-        "plan": args.plan,
-        "band": {"net": args.net},
+        "plan": plan,
+        "band": {"net": net},
         "pure": pure,
         "tainted": (not pure) or parent["tainted"],
         "outcome": {"exit": proc.returncode, "run_ms": run_ms, "commit_ms": commit_ms},
@@ -203,13 +205,33 @@ exec sh -c "$ENVDAG_PLAN"
     }
     save_node(node)
     (STORE / "logs" / f"{node_id}.log").write_text(
-        f"$ {args.plan}\n--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}"
+        f"$ {plan}\n--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}"
     )
     set_head(node_id)
-    status = "ok" if proc.returncode == 0 else f"FAILED exit={proc.returncode}"
-    print(f"[{node_id}] {status}  {files_changed} files  {run_ms}ms  "
-          f"band={'net' if args.net else 'pure'}", file=sys.stderr)
-    print(node_id)
+    node["deduped"] = False
+    return node
+
+
+def node_log(node_id):
+    return (STORE / "logs" / f"{node_id}.log").read_text()
+
+
+def cmd_run(args):
+    try:
+        node = execute_plan(
+            args.parent or get_head(), args.plan, net=args.net, timeout=args.timeout,
+        )
+    except RuntimeError as err:
+        sys.exit(str(err))
+    if node["deduped"]:
+        print(f"dedup: state already exists as node {node['id']}", file=sys.stderr)
+    else:
+        status = "ok" if node["outcome"]["exit"] == 0 else \
+            f"FAILED exit={node['outcome']['exit']}"
+        print(f"[{node['id']}] {status}  {node['files_changed']} files  "
+              f"{node['outcome']['run_ms']}ms  "
+              f"band={'net' if args.net else 'pure'}", file=sys.stderr)
+    print(node["id"])
 
 
 def cmd_tree(args):
@@ -264,11 +286,11 @@ def cmd_log(args):
     print((STORE / "logs" / f"{args.node}.log").read_text())
 
 
-def cmd_materialize(args):
+def materialize_node(node_id, dest):
     """Flatten a node's full state into a plain directory."""
-    dst = Path(args.dest)
+    dst = Path(dest)
     dst.mkdir(parents=True, exist_ok=True)
-    chain = list(reversed(ancestor_chain(args.node)))  # oldest first
+    chain = list(reversed(ancestor_chain(node_id)))  # oldest first
     shutil.copytree(STORE / "base", dst, symlinks=True, dirs_exist_ok=True)
     for node in chain:
         if not node["layer"]:
@@ -291,7 +313,11 @@ def cmd_materialize(args):
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(path, target)
-    print(dst)
+    return dst
+
+
+def cmd_materialize(args):
+    print(materialize_node(args.node, args.dest))
 
 
 def main():
