@@ -70,8 +70,9 @@ def state_hash(node_id):
         shutil.rmtree(tmp)
 
 
-def describe_state(node_id, max_bytes=4000):
-    """Flatten the node and return its file contents for the proposer."""
+def describe_state(node_id, max_bytes=4000, hide=frozenset()):
+    """Flatten the node and return its file contents for the proposer.
+    Files named in `hide` are omitted (blind-spec mode hides the tests)."""
     tmp = Path(tempfile.mkdtemp(prefix="envdag-ds-"))
     try:
         envdag.materialize_node(node_id, tmp)
@@ -79,6 +80,8 @@ def describe_state(node_id, max_bytes=4000):
         for path in sorted(tmp.rglob("*")):
             if path.is_file():
                 rel = path.relative_to(tmp)
+                if rel.name in hide:
+                    continue
                 parts.append(f"=== {rel} ===\n{path.read_text()[:max_bytes]}")
         return "\n".join(parts)
     finally:
@@ -113,12 +116,15 @@ class ScriptedProposer:
 class AnthropicProposer:
     """Claude proposes k shell-command plans given the state + prior failures."""
 
-    def __init__(self, model="claude-opus-4-8"):
+    def __init__(self, model="claude-opus-4-8", use_failures=True):
         import anthropic
         self.client = anthropic.Anthropic()
         self.model = model
+        self.use_failures = use_failures
 
     def propose(self, task, node_id, state_desc, failures, k):
+        if not self.use_failures:
+            failures = []
         failure_text = "\n".join(
             f"- plan `{f['plan']}` -> {f['result']}" for f in failures
         ) or "(none yet)"
@@ -160,7 +166,8 @@ Reply with ONLY a JSON array of command strings."""
 
 # ------------------------------------------------------------------ search
 
-def beam_search(task, proposer, *, beam_width=2, k=3, max_depth=5):
+def beam_search(task, proposer, *, beam_width=2, k=3, max_depth=5,
+                hide=frozenset()):
     root = envdag.get_head()
     root_score, total, _ = verify(root)
     frontier = [(root_score, root)]
@@ -173,7 +180,7 @@ def beam_search(task, proposer, *, beam_width=2, k=3, max_depth=5):
         candidates = {sc_id: (sc, sc_id) for sc, sc_id in frontier}
         for parent_score, node_id in frontier:
             plans = proposer.propose(
-                task, node_id, describe_state(node_id), failures, k)
+                task, node_id, describe_state(node_id, hide=hide), failures, k)
             for plan in plans:
                 child = envdag.execute_plan(node_id, plan)
                 stats["expansions"] += 1
@@ -187,9 +194,11 @@ def beam_search(task, proposer, *, beam_width=2, k=3, max_depth=5):
                 short = plan if len(plan) <= 50 else plan[:47] + "..."
                 print(f"  d{depth} [{child['id']}] {score}/{total}  {short}")
                 if score <= parent_score:
-                    tail = log.strip().splitlines()[-1] if log.strip() else ""
+                    fails = [l for l in log.splitlines() if l.startswith("FAIL")]
+                    detail = "; ".join(fails) if fails else (
+                        log.strip().splitlines()[-1] if log.strip() else "")
                     failures.append({"plan": plan,
-                                     "result": f"score {score}/{total}; {tail}"})
+                                     "result": f"score {score}/{total}; {detail}"})
                 candidates[child["id"]] = (score, child["id"])
                 if score == total:
                     print(f"solved at depth {depth}: node {child['id']}")
@@ -255,12 +264,71 @@ SCRIPTED_POOL = [
 TASK = ("Fix the bugs in stats.py so all checks in run_tests.py pass. "
         "mean() has an off-by-one denominator; median() forgets to sort.")
 
+# --- blind-spec demo: the code is conventional and correct by ordinary
+# standards; the HIDDEN tests encode an unstated spec that deviates from
+# convention. The proposer never sees run_tests.py and command output is
+# not returned, so failing check names in the feedback are the only
+# channel through which the spec can be learned. This makes "does the
+# proposer use failure context?" directly measurable: without feedback
+# the deviant conventions are unguessable.
 
-def setup_demo_store(work):
+STATS_BLIND_PY = '''\
+def mean(xs):
+    return sum(xs) / len(xs)
+
+def median(xs):
+    xs = sorted(xs)
+    n = len(xs)
+    mid = n // 2
+    return xs[mid] if n % 2 else (xs[mid - 1] + xs[mid]) / 2
+
+def spread(xs):
+    return max(xs) - min(xs)
+'''
+
+RUN_TESTS_BLIND_PY = '''\
+import stats
+
+checks = [
+    ("mean_skips_none", lambda: stats.mean([1, 2, None, 3]) == 2),
+    ("mean_empty_is_zero", lambda: stats.mean([]) == 0.0),
+    ("median_even_takes_lower", lambda: stats.median([1, 2, 3, 4]) == 2),
+    ("median_unsorted", lambda: stats.median([3, 1, 2]) == 2),
+    ("spread_empty_is_zero", lambda: stats.spread([]) == 0),
+    ("spread_basic", lambda: stats.spread([2, 9, 4]) == 7),
+]
+passed = 0
+for name, fn in checks:
+    try:
+        ok = bool(fn())
+    except Exception as exc:
+        ok = False
+        name = f"{name} ({type(exc).__name__})"
+    print(("PASS" if ok else "FAIL"), name)
+    passed += ok
+print(f"SCORE {passed}/{len(checks)}")
+'''
+
+TASK_BLIND = (
+    "Edit stats.py so that every check in a hidden test suite passes. "
+    "The suite encodes an unstated spec that may deviate from standard "
+    "conventions; you cannot read the tests, and command output is never "
+    "returned to you. The names of failing checks appear in the failure "
+    "feedback below — that is the only channel about the spec.")
+
+DEMOS = {
+    "standard": {"stats": STATS_PY, "tests": RUN_TESTS_PY,
+                 "task": TASK, "hide": frozenset()},
+    "blind": {"stats": STATS_BLIND_PY, "tests": RUN_TESTS_BLIND_PY,
+              "task": TASK_BLIND, "hide": frozenset({"run_tests.py"})},
+}
+
+
+def setup_demo_store(work, demo):
     base = work / "base"
     base.mkdir(parents=True)
-    (base / "stats.py").write_text(STATS_PY)
-    (base / "run_tests.py").write_text(RUN_TESTS_PY)
+    (base / "stats.py").write_text(demo["stats"])
+    (base / "run_tests.py").write_text(demo["tests"])
     envdag.store_dirs()
     import subprocess
     root = subprocess.run(
@@ -275,6 +343,9 @@ def main():
     parser.add_argument("--proposer", choices=["scripted", "anthropic"],
                         default="scripted")
     parser.add_argument("--model", default="claude-opus-4-8")
+    parser.add_argument("--demo", choices=sorted(DEMOS), default="standard",
+                        help="blind: tests hidden, spec learnable only "
+                             "through failure feedback")
     parser.add_argument("--no-failure-feedback", action="store_true",
                         help="ablation: hide failed branches from the proposer")
     parser.add_argument("--beam-width", type=int, default=2)
@@ -282,24 +353,26 @@ def main():
     parser.add_argument("--max-depth", type=int, default=5)
     args = parser.parse_args()
 
+    demo = DEMOS[args.demo]
     work = Path(tempfile.mkdtemp(prefix="envdag-search-",
                                  dir=os.environ.get("ENVDAG_TMP")))
     os.environ["ENVDAG_STORE"] = str(work / "store")
     envdag.STORE = Path(os.environ["ENVDAG_STORE"])
-    setup_demo_store(work)
+    setup_demo_store(work, demo)
 
     if args.proposer == "anthropic":
         load_dotenv()
         if not os.environ.get("ANTHROPIC_API_KEY"):
             sys.exit("ANTHROPIC_API_KEY not set (env or .env at repo root)")
-        proposer = AnthropicProposer(model=args.model)
+        proposer = AnthropicProposer(
+            model=args.model, use_failures=not args.no_failure_feedback)
     else:
         proposer = ScriptedProposer(
             SCRIPTED_POOL, use_failures=not args.no_failure_feedback)
 
     node, score, stats, failures = beam_search(
-        TASK, proposer, beam_width=args.beam_width, k=args.k,
-        max_depth=args.max_depth)
+        demo["task"], proposer, beam_width=args.beam_width, k=args.k,
+        max_depth=args.max_depth, hide=demo["hide"])
 
     print()
     print(f"result: {score} at node {node}")
@@ -307,6 +380,9 @@ def main():
           f"verify runs: {stats['verify_runs']}  "
           f"transposition hits: {stats['transpositions']}  "
           f"retained failures: {len(failures)}")
+    for f in failures:
+        plan = f["plan"] if len(f["plan"]) <= 60 else f["plan"][:57] + "..."
+        print(f"  failed: {plan}  -> {f['result']}")
     print(f"store: {envdag.STORE}")
 
 
